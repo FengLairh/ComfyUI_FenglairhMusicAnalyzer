@@ -1,6 +1,6 @@
 [project]
 name = "comfyui-fenglairh-music-analyzer"
-version = "0.1.0"
+version = "0.1.1"
 description = "Music analysis node for MV-director LLM workflows in ComfyUI."
 requires-python = ">=3.10"
 dependencies = [

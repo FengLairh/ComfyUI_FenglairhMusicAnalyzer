@@ -170,3 +170,21 @@ AUDIO ──→ Fenglairh Music Analysis for LLM
 5. emotion curve 是 audio proxy，人物语义情绪必须结合歌词和用户意图。
 6. runtime_profile=local_h3_audio_drive 时，遵循 source_duration_sec，不要擅自裁剪到 15 秒。
 ```
+
+
+## v0.1.1 推荐参数
+
+```text
+runtime_profile = local_h3_audio_drive
+energy_window_sec = 0.5
+emotion_window_sec = 4.0
+section_target_sec = 6.0
+min_section_sec = 3.0
+drum_sensitivity = 0.60
+max_rhythm_events_for_llm = 24
+```
+
+### `transcript_text` 最佳用法
+- `whisper_output`：继续连接 MTB 的 `WHISPER_OUTPUT`，用于时间边界。
+- `transcript_text`：如果你有准确/修正后的歌词，接这里。v0.1.1 会按 Whisper 时间边界重建 `lyrics.segments`。
+- 没有准确歌词时可留空，节点会使用 ASR 的 `text` 尝试重建。

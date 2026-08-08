@@ -185,64 +185,124 @@ def _to_plain_object(value: Any) -> Any:
     return {}
 
 
+
+def _split_text_units(text: str) -> List[str]:
+    text = (text or "").strip()
+    if not text:
+        return []
+    parts = [x.strip() for x in re.split(r"[\n\r]+|(?<=[。！？!?；;，,])", text) if x.strip()]
+    if len(parts) > 1:
+        return parts
+    parts = [x.strip() for x in re.split(r"\s+", text) if x.strip()]
+    return parts if len(parts) > 1 else [text]
+
+
+def _allocate_text_to_intervals(text: str, boundaries: List[float]) -> List[Dict[str, Any]]:
+    """Rebuild phrase text when Whisper gives timestamps but no native text segments."""
+    if not text or len(boundaries) < 2:
+        return []
+    boundaries = sorted(set(float(x) for x in boundaries))
+    intervals = [(boundaries[i], boundaries[i+1]) for i in range(len(boundaries)-1)]
+    units = _split_text_units(text)
+    if not intervals or not units:
+        return []
+
+    if len(units) == len(intervals):
+        return [{
+            "id": f"lyr_{i:03d}",
+            "start_sec": _round(a),
+            "end_sec": _round(b),
+            "text": units[i],
+            "alignment": "explicit_phrase_count_match",
+        } for i, (a, b) in enumerate(intervals)]
+
+    compact = re.sub(r"\s+", "", "".join(units))
+    n = len(compact)
+    if n == 0:
+        return []
+
+    durations = np.asarray([max(b-a, 0.01) for a, b in intervals], dtype=np.float64)
+    raw = durations / durations.sum() * n
+    counts = np.floor(raw).astype(int)
+    if n >= len(intervals):
+        counts[counts == 0] = 1
+
+    diff = n - int(counts.sum())
+    order = np.argsort(-(raw - np.floor(raw)))
+    if diff > 0:
+        for i in order[:diff]:
+            counts[i] += 1
+    elif diff < 0:
+        for i in np.argsort(-counts):
+            while diff < 0 and counts[i] > 1:
+                counts[i] -= 1
+                diff += 1
+            if diff == 0:
+                break
+    counts[-1] += n - int(counts.sum())
+
+    out, cur = [], 0
+    for i, ((a, b), count) in enumerate(zip(intervals, counts.tolist())):
+        piece = compact[cur:cur+max(count, 0)]
+        cur += max(count, 0)
+        out.append({
+            "id": f"lyr_{i:03d}",
+            "start_sec": _round(a),
+            "end_sec": _round(b),
+            "text": piece,
+            "alignment": "duration_proportional_reconstruction",
+        })
+    return out
+
+
 def _extract_transcript(whisper_output: Any = None, transcript_text: str = "") -> Dict[str, Any]:
     warnings = []
     obj = _to_plain_object(whisper_output)
-
-    raw_text = ""
-    reported_language = None
-    tokens = []
-    segments = []
+    raw_text, reported_language, tokens, segments = "", None, [], []
 
     if isinstance(obj, dict):
         raw_text = str(obj.get("text") or obj.get("transcript") or "")
         reported_language = obj.get("language")
         tokens = obj.get("tokens") or []
-
         for key in ("segments", "chunks"):
             candidate = obj.get(key)
             if isinstance(candidate, list):
-                for i, seg in enumerate(candidate):
+                for seg in candidate:
                     if not isinstance(seg, dict):
                         continue
                     text = str(seg.get("text") or "").strip()
-                    start = seg.get("start")
-                    end = seg.get("end")
-                    if "timestamp" in seg and isinstance(seg["timestamp"], (list, tuple)) and len(seg["timestamp"]) >= 2:
-                        start, end = seg["timestamp"][0], seg["timestamp"][1]
+                    start, end = seg.get("start"), seg.get("end")
+                    ts = seg.get("timestamp")
+                    if isinstance(ts, (list, tuple)) and len(ts) >= 2:
+                        start, end = ts[0], ts[1]
                     if start is None or end is None:
                         continue
-                    try:
-                        segments.append({
-                            "id": f"lyr_{i:03d}",
-                            "start_sec": _round(start),
-                            "end_sec": _round(end),
-                            "text": text
-                        })
-                    except Exception:
-                        continue
+                    segments.append({
+                        "id": f"lyr_{len(segments):03d}",
+                        "start_sec": _round(start),
+                        "end_sec": _round(end),
+                        "text": text,
+                        "alignment": "native_whisper_segment",
+                    })
 
-    if transcript_text and transcript_text.strip():
-        clean_text = transcript_text.strip()
-        if not raw_text:
-            raw_text = clean_text
-    else:
-        clean_text = raw_text.strip()
-
-    detected_language = _detect_text_language(clean_text)
-    language = detected_language or reported_language
-    mismatch = bool(reported_language and detected_language and reported_language != detected_language)
+    corrected = (transcript_text or "").strip()
+    clean_text = corrected if corrected else raw_text.strip()
+    detected = _detect_text_language(clean_text)
+    language = detected or reported_language
+    mismatch = bool(reported_language and detected and reported_language != detected)
     if mismatch:
-        warnings.append(
-            f"ASR language mismatch: reported={reported_language}, detected_from_text={detected_language}."
-        )
+        warnings.append(f"ASR language mismatch: reported={reported_language}, detected_from_text={detected}.")
 
     timestamp_markers = _extract_timestamp_tokens(tokens)
-    if timestamp_markers and not segments:
-        warnings.append(
-            "Whisper timestamp tokens were available, but no segment-level text mapping was available; "
-            "timestamps are exposed as phrase boundaries only."
-        )
+    reconstructed = False
+    if not segments and clean_text and len(timestamp_markers) >= 2:
+        segments = _allocate_text_to_intervals(clean_text, timestamp_markers)
+        reconstructed = bool(segments)
+        if reconstructed:
+            warnings.append(
+                "Whisper had timestamp tokens but no native segment text; lyric segments were reconstructed. "
+                "For best accuracy, connect corrected lyrics to transcript_text."
+            )
 
     return {
         "language": language,
@@ -252,8 +312,14 @@ def _extract_transcript(whisper_output: Any = None, transcript_text: str = "") -
         "clean_text": clean_text,
         "segments": segments,
         "vocal_phrase_boundaries_sec": [_round(t) for t in timestamp_markers],
+        "segment_reconstruction_used": reconstructed,
         "warnings": warnings,
     }
+
+
+# -----------------------------
+# DSP Analysis
+
 
 
 # -----------------------------
@@ -341,6 +407,7 @@ def _analyze_energy(y: np.ndarray, sr: int, window_sec: float) -> Dict[str, Any]
     }
 
 
+
 def _band_ratio(S_col: np.ndarray, freqs: np.ndarray, lo: float, hi: float) -> float:
     mask = (freqs >= lo) & (freqs < hi)
     if not np.any(mask):
@@ -351,7 +418,6 @@ def _band_ratio(S_col: np.ndarray, freqs: np.ndarray, lo: float, hi: float) -> f
 def _analyze_drums(y: np.ndarray, sr: int, sensitivity: float) -> Dict[str, Any]:
     sensitivity = float(np.clip(sensitivity, 0.05, 0.99))
     hop = 512
-
     try:
         _, y_perc = librosa.effects.hpss(y)
     except Exception:
@@ -359,88 +425,65 @@ def _analyze_drums(y: np.ndarray, sr: int, sensitivity: float) -> Dict[str, Any]
 
     onset_env = librosa.onset.onset_strength(y=y_perc, sr=sr, hop_length=hop)
     if onset_env.size == 0:
-        return {"kick_events": [], "snare_events": [], "hihat_events": [], "onset_events": []}
+        return {"kick_events": [], "snare_events": [], "hihat_events": [], "onset_events": [],
+                "counts": {"kick": 0, "snare": 0, "hihat": 0, "onset": 0}}
 
-    onset_env_n = _normalize01(onset_env)
-    # Higher sensitivity => lower threshold.
-    delta = max(0.05, 0.32 * (1.05 - sensitivity))
+    # Avoid the v0.1.0 "all strengths == 1.0" saturation.
+    denom = max(float(np.percentile(onset_env, 99)), 1e-9)
+    onset_strength = np.clip(onset_env / denom, 0.0, 1.0)
+
+    delta = max(0.04, 0.30 * (1.05 - sensitivity))
     frames = librosa.onset.onset_detect(
-        onset_envelope=onset_env,
-        sr=sr,
-        hop_length=hop,
-        backtrack=False,
-        units="frames",
-        delta=delta,
-        wait=max(1, int(0.055 * sr / hop)),
+        onset_envelope=onset_env, sr=sr, hop_length=hop, backtrack=False,
+        units="frames", delta=delta, wait=max(1, int(0.055 * sr / hop))
     )
 
     S = np.abs(librosa.stft(y_perc, n_fft=2048, hop_length=hop))
     freqs = librosa.fft_frequencies(sr=sr, n_fft=2048)
-
+    duration = len(y) / sr
     kick, snare, hihat, all_events = [], [], [], []
-    max_frame = S.shape[1] - 1
 
     for fr in frames:
-        fr_i = int(np.clip(fr, 0, max_frame))
-        t = float(librosa.frames_to_time(fr_i, sr=sr, hop_length=hop))
-        if t < 0 or t > len(y) / sr + 1e-6:
+        fi = int(np.clip(fr, 0, S.shape[1]-1))
+        t = float(librosa.frames_to_time(fi, sr=sr, hop_length=hop))
+        if t > duration + 1e-6:
+            continue
+        col = S[:, fi]
+        centroid = float(librosa.feature.spectral_centroid(S=col.reshape(-1,1), sr=sr)[0,0])
+
+        low = _band_ratio(col, freqs, 20, 190)
+        lowmid = _band_ratio(col, freqs, 190, 700)
+        mid = _band_ratio(col, freqs, 700, 4500)
+        high = _band_ratio(col, freqs, 4500, min(sr/2, 16000))
+        total = max(low + lowmid + mid + high, 1e-9)
+        lr, lmr, mr, hr = low/total, lowmid/total, mid/total, high/total
+
+        kick_score = 0.62*lr + 0.18*lmr + 0.20*float(np.clip((2600-centroid)/2600,0,1))
+        hihat_score = 0.72*hr + 0.28*float(np.clip((centroid-3500)/7000,0,1))
+        snare_score = 0.46*mr + 0.24*lmr + 0.30*(1-float(np.clip(abs(centroid-2600)/3000,0,1)))
+        scores = {"kick": kick_score, "snare": snare_score, "hihat": hihat_score}
+        typ = max(scores, key=scores.get)
+        class_conf = float(np.clip(scores[typ], 0, 1))
+        strength = float(np.clip(0.65*onset_strength[min(fi, len(onset_strength)-1)] + 0.35*class_conf, 0, 1))
+        if strength < (0.25 - 0.12*sensitivity):
             continue
 
-        col = S[:, fr_i]
-        low = _band_ratio(col, freqs, 20, 220)
-        mid = _band_ratio(col, freqs, 220, 5000)
-        high = _band_ratio(col, freqs, 5000, min(sr / 2, 16000))
-        total = max(low + mid + high, 1e-9)
-        lr, mr, hr = low / total, mid / total, high / total
+        ev = {"time_sec": _round(t), "strength": _round(strength,4),
+              "class_confidence": _round(class_conf,4), "label": typ}
+        all_events.append(ev)
+        {"kick": kick, "snare": snare, "hihat": hihat}[typ].append(ev)
 
-        strength = float(onset_env_n[min(fr_i, len(onset_env_n) - 1)])
-        centroid = float(
-            librosa.feature.spectral_centroid(S=col.reshape(-1, 1), sr=sr)[0, 0]
-        )
-
-        if lr >= 0.52 or (low > 1.25 * (mid + high)):
-            typ = "kick"
-        elif hr >= 0.42 and centroid >= 4200:
-            typ = "hihat"
-        else:
-            typ = "snare"
-
-        event = {
-            "time_sec": _round(t),
-            "strength": _round(strength, 4),
-            "label": typ,
-        }
-        all_events.append(event)
-        if typ == "kick":
-            kick.append(event)
-        elif typ == "hihat":
-            hihat.append(event)
-        else:
-            snare.append(event)
-
-    kick = _dedupe_times(kick, 0.14)
-    snare = _dedupe_times(snare, 0.14)
+    kick = _dedupe_times(kick, 0.16)
+    snare = _dedupe_times(snare, 0.16)
     hihat = _dedupe_times(hihat, 0.08)
     all_events = _dedupe_times(all_events, 0.055)
 
     return {
-        "kick_events": kick,
-        "snare_events": snare,
-        "hihat_events": hihat,
+        "kick_events": kick, "snare_events": snare, "hihat_events": hihat,
         "onset_events": all_events,
-        "counts": {
-            "kick": len(kick),
-            "snare": len(snare),
-            "hihat": len(hihat),
-            "onset": len(all_events),
-        },
-        "method": "percussive_onset_band_classification_heuristic",
+        "counts": {"kick": len(kick), "snare": len(snare), "hihat": len(hihat), "onset": len(all_events)},
+        "method": "HPSS_percussive_onset_band_classification_v0.1.1",
     }
-
-
-_MAJOR_PROFILE = np.array([6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88])
-_MINOR_PROFILE = np.array([6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17])
-_KEY_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 
 
 def _estimate_key_mode(y: np.ndarray, sr: int) -> Tuple[Optional[str], Optional[str], float]:
@@ -481,7 +524,7 @@ def _analyze_emotion_proxy(
 ) -> Dict[str, Any]:
     duration = len(y) / sr
     window_sec = max(2.0, float(window_sec))
-    hop_sec = max(1.0, window_sec * 0.75)
+    hop_sec = window_sec
 
     # Energy interpolation helper.
     et = np.array([p["time_sec"] for p in energy_curve], dtype=np.float32) if energy_curve else np.array([0.0])
@@ -551,76 +594,95 @@ def _analyze_emotion_proxy(
     }
 
 
-def _analyze_sections(
-    y: np.ndarray,
-    sr: int,
-    target_sec: float,
-    energy_curve: List[Dict[str, Any]],
-) -> Dict[str, Any]:
+
+def _merge_short_sections(sections: List[Dict[str, Any]], min_sec: float) -> List[Dict[str, Any]]:
+    sections = [dict(x) for x in sections]
+    min_sec = max(float(min_sec), 1.0)
+    changed = True
+    while changed and len(sections) > 1:
+        changed = False
+        for i, sec in enumerate(sections):
+            if sec["end_sec"] - sec["start_sec"] >= min_sec:
+                continue
+            if i == 0:
+                target = 1
+            elif i == len(sections)-1:
+                target = i-1
+            else:
+                dl = abs(sections[i-1]["energy_mean"] - sec["energy_mean"])
+                dr = abs(sections[i+1]["energy_mean"] - sec["energy_mean"])
+                target = i-1 if dl <= dr else i+1
+
+            if target < i:
+                sections[target]["end_sec"] = sec["end_sec"]
+                sections[target]["energy_mean"] = (sections[target]["energy_mean"] + sec["energy_mean"]) / 2
+                sections.pop(i)
+            else:
+                sections[target]["start_sec"] = sec["start_sec"]
+                sections[target]["energy_mean"] = (sections[target]["energy_mean"] + sec["energy_mean"]) / 2
+                sections.pop(i)
+            changed = True
+            break
+
+    for i, sec in enumerate(sections):
+        sec["id"] = f"sec_{i:02d}"
+        sec["start_sec"], sec["end_sec"] = _round(sec["start_sec"]), _round(sec["end_sec"])
+        sec["energy_mean"] = _round(sec["energy_mean"], 4)
+    return sections
+
+
+def _analyze_sections(y: np.ndarray, sr: int, target_sec: float, min_section_sec: float,
+                      energy_curve: List[Dict[str, Any]]) -> Dict[str, Any]:
     duration = len(y) / sr
     if duration < 4:
-        return {"sections": [{"start_sec": 0.0, "end_sec": _round(duration), "label": "section_A"}]}
+        return {"sections": [{"id":"sec_00","start_sec":0.0,"end_sec":_round(duration),
+                              "label":"section_A","energy_mean":0.0,"role_hint":"undetermined"}]}
 
     target_sec = max(3.0, float(target_sec))
-    k = int(np.clip(round(duration / target_sec), 2, 8))
-
+    k = int(np.clip(round(duration / target_sec), 2, 7))
     hop = 512
     try:
         chroma = librosa.feature.chroma_stft(y=y, sr=sr, hop_length=hop)
         mfcc = librosa.feature.mfcc(y=y, sr=sr, n_mfcc=8, hop_length=hop)
-        # Normalize features to avoid MFCC scale dominating.
-        chroma_n = librosa.util.normalize(chroma, axis=1)
-        mfcc_n = librosa.util.normalize(mfcc, axis=1)
-        feat = np.vstack([chroma_n, mfcc_n])
+        feat = np.vstack([librosa.util.normalize(chroma, axis=1), librosa.util.normalize(mfcc, axis=1)])
         bounds = librosa.segment.agglomerative(feat, k=k)
-        bounds = np.unique(np.concatenate([[0], bounds, [feat.shape[1] - 1]]))
+        bounds = np.unique(np.concatenate([[0], bounds, [feat.shape[1]-1]]))
         times = librosa.frames_to_time(bounds, sr=sr, hop_length=hop)
-        times[0] = 0.0
-        times[-1] = duration
+        times[0], times[-1] = 0.0, duration
     except Exception:
-        times = np.linspace(0.0, duration, k + 1)
+        times = np.linspace(0.0, duration, k+1)
 
     et = np.array([p["time_sec"] for p in energy_curve], dtype=np.float32) if energy_curve else np.array([0.0])
     ev = np.array([p["value"] for p in energy_curve], dtype=np.float32) if energy_curve else np.array([0.0])
 
     sections = []
-    means = []
-    for i in range(len(times) - 1):
-        a, b = float(times[i]), float(times[i + 1])
+    for i in range(len(times)-1):
+        a, b = float(times[i]), float(times[i+1])
         mask = (et >= a) & (et <= b)
         mean_e = float(np.mean(ev[mask])) if np.any(mask) else float(np.interp((a+b)/2, et, ev))
-        means.append(mean_e)
-        sections.append({
-            "id": f"sec_{i:02d}",
-            "start_sec": _round(a),
-            "end_sec": _round(b),
-            "label": f"section_{chr(65+i)}",
-            "energy_mean": _round(mean_e, 4),
-            "role_hint": "undetermined",
-        })
+        sections.append({"id":f"sec_{i:02d}","start_sec":a,"end_sec":b,
+                         "label":f"section_{chr(65+i)}","energy_mean":mean_e,"role_hint":"undetermined"})
 
-    if sections:
-        max_idx = int(np.argmax(means))
-        min_idx = int(np.argmin(means))
-        for i, sec in enumerate(sections):
-            if i == 0 and sec["energy_mean"] <= float(np.median(means)):
-                sec["role_hint"] = "intro_or_low_energy_open"
-            elif i == len(sections) - 1 and sec["energy_mean"] <= float(np.median(means)):
-                sec["role_hint"] = "outro_or_release"
-            elif i == max_idx:
-                sec["role_hint"] = "peak_or_chorus_candidate"
-            elif i > 0 and means[i] - means[i-1] >= 0.12:
-                sec["role_hint"] = "build_or_transition"
-            else:
-                sec["role_hint"] = "verse_or_steady_section"
+    sections = _merge_short_sections(sections, min_section_sec)
+    means = [x["energy_mean"] for x in sections]
+    median = float(np.median(means))
+    peak_i = int(np.argmax(means))
+    for i, sec in enumerate(sections):
+        if i == 0 and sec["energy_mean"] <= median:
+            sec["role_hint"] = "intro_or_low_energy_open"
+        elif i == len(sections)-1 and sec["energy_mean"] <= median:
+            sec["role_hint"] = "outro_or_release"
+        elif i == peak_i:
+            sec["role_hint"] = "peak_or_chorus_candidate"
+        elif i > 0 and sec["energy_mean"] - sections[i-1]["energy_mean"] >= 0.12:
+            sec["role_hint"] = "build_or_transition"
+        else:
+            sec["role_hint"] = "verse_or_steady_section"
 
     return {
         "sections": sections,
-        "method": "unsupervised_audio_boundary_segmentation",
-        "semantic_warning": (
-            "Section boundaries are audio-derived. Labels such as verse/chorus are role hints, "
-            "not guaranteed semantic section recognition."
-        )
+        "method": "unsupervised_boundary_plus_short_section_merge_v0.1.1",
+        "semantic_warning": "Section boundaries are audio-derived role hints, not guaranteed verse/chorus semantics."
     }
 
 
@@ -642,9 +704,75 @@ def _align_boundaries_to_beats(boundaries: List[float], beats: List[float], dura
     return [_round(x) for x in out]
 
 
+def _energy_state(v: float) -> str:
+    return "low" if v < 0.22 else "medium" if v < 0.48 else "high" if v < 0.75 else "peak"
+
+
+def _compress_energy_arc(curve: List[Dict[str, Any]], duration: float) -> List[Dict[str, Any]]:
+    if not curve:
+        return []
+    arcs, start = [], 0
+    states = [_energy_state(float(x["value"])) for x in curve]
+    for i in range(1, len(curve)):
+        if states[i] != states[start]:
+            vals = [float(x["value"]) for x in curve[start:i]]
+            arcs.append({"start_sec":curve[start]["time_sec"],"end_sec":curve[i]["time_sec"],
+                         "state":states[start],"mean_energy":_round(float(np.mean(vals)),4)})
+            start = i
+    vals = [float(x["value"]) for x in curve[start:]]
+    arcs.append({"start_sec":curve[start]["time_sec"],"end_sec":_round(duration),
+                 "state":states[start],"mean_energy":_round(float(np.mean(vals)),4)})
+    return arcs[:16]
+
+
+def _compress_emotion_arc(curve: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    out = []
+    for x in curve:
+        item = {"start_sec":x["start_sec"],"end_sec":x["end_sec"],"state":x["label"],"intensity":x["intensity"]}
+        if out and out[-1]["state"] == item["state"]:
+            out[-1]["end_sec"] = item["end_sec"]
+            out[-1]["intensity"] = _round((out[-1]["intensity"] + item["intensity"])/2, 4)
+        else:
+            out.append(item)
+    return out[:12]
+
+
+def _build_director_events(phrase_cuts, sections, energy_peaks, bars, drums, max_items):
+    events = []
+    for t in phrase_cuts[:8]:
+        events.append({"time_sec":float(t),"type":"phrase_cut","strength":1.0})
+    for sec in sections[1:8]:
+        events.append({"time_sec":float(sec["start_sec"]),"type":"section_boundary","strength":0.88})
+    for t in energy_peaks[:6]:
+        events.append({"time_sec":float(t),"type":"energy_peak","strength":0.82})
+    for t in bars[:6]:
+        events.append({"time_sec":float(t),"type":"bar_start","strength":0.62})
+    for typ, quota in (("kick",6),("snare",6)):
+        for e in _compact_events(drums.get(f"{typ}_events", []), quota):
+            events.append({"time_sec":float(e["time_sec"]),"type":typ,"strength":float(e["strength"])})
+
+    pri = {"phrase_cut":100,"section_boundary":90,"energy_peak":80,"kick":70,"bar_start":60,"snare":50}
+    events.sort(key=lambda x:x["time_sec"])
+    merged = []
+    for e in events:
+        if merged and abs(e["time_sec"] - merged[-1]["time_sec"]) < 0.10:
+            if pri.get(e["type"],0) > pri.get(merged[-1]["type"],0):
+                merged[-1] = e
+            else:
+                merged[-1]["strength"] = max(merged[-1]["strength"], e["strength"])
+        else:
+            merged.append(e)
+
+    required = [e for e in merged if e["type"] == "phrase_cut"]
+    optional = [e for e in merged if e["type"] != "phrase_cut"]
+    weights = {"section_boundary":.95,"energy_peak":.9,"kick":.85,"bar_start":.7,"snare":.65}
+    optional.sort(key=lambda x: weights.get(x["type"],.5)*x["strength"], reverse=True)
+    return sorted((required + optional[:max(0, int(max_items)-len(required))]), key=lambda x:x["time_sec"])
+
 # -----------------------------
 # Main node
 # -----------------------------
+
 
 class FenglairhMusicAnalysisForLLM:
     @classmethod
@@ -652,299 +780,145 @@ class FenglairhMusicAnalysisForLLM:
         return {
             "required": {
                 "audio": ("AUDIO",),
-                "runtime_profile": (
-                    ["local_h3_audio_drive", "official_h3_api"],
-                    {"default": "local_h3_audio_drive"}
-                ),
-                "energy_window_sec": (
-                    "FLOAT",
-                    {"default": 0.5, "min": 0.1, "max": 2.0, "step": 0.1}
-                ),
-                "emotion_window_sec": (
-                    "FLOAT",
-                    {"default": 4.0, "min": 2.0, "max": 10.0, "step": 0.5}
-                ),
-                "section_target_sec": (
-                    "FLOAT",
-                    {"default": 6.0, "min": 3.0, "max": 15.0, "step": 0.5}
-                ),
-                "drum_sensitivity": (
-                    "FLOAT",
-                    {"default": 0.60, "min": 0.05, "max": 0.99, "step": 0.01}
-                ),
-                "max_rhythm_events_for_llm": (
-                    "INT",
-                    {"default": 24, "min": 8, "max": 64, "step": 1}
-                ),
+                "runtime_profile": (["local_h3_audio_drive", "official_h3_api"], {"default":"local_h3_audio_drive"}),
+                "energy_window_sec": ("FLOAT", {"default":0.5,"min":0.1,"max":2.0,"step":0.1}),
+                "emotion_window_sec": ("FLOAT", {"default":4.0,"min":2.0,"max":10.0,"step":0.5}),
+                "section_target_sec": ("FLOAT", {"default":6.0,"min":3.0,"max":15.0,"step":0.5}),
+                "min_section_sec": ("FLOAT", {"default":3.0,"min":1.5,"max":8.0,"step":0.5}),
+                "drum_sensitivity": ("FLOAT", {"default":0.60,"min":0.05,"max":0.99,"step":0.01}),
+                "max_rhythm_events_for_llm": ("INT", {"default":24,"min":8,"max":48,"step":1}),
             },
             "optional": {
-                "whisper_output": ("WHISPER_OUTPUT", {"forceInput": True}),
-                "transcript_text": ("STRING", {"forceInput": True}),
-                "creative_brief": ("STRING", {
-                    "multiline": True,
-                    "default": "",
-                    "forceInput": False
-                }),
-            },
+                "whisper_output": ("WHISPER_OUTPUT", {"forceInput":True}),
+                "transcript_text": ("STRING", {"forceInput":True}),
+                "creative_brief": ("STRING", {"multiline":True,"default":"","forceInput":False}),
+            }
         }
 
-    RETURN_TYPES = (
-        "AUDIO",
-        "STRING",
-        "STRING",
-        "STRING",
-        "STRING",
-        "STRING",
-        "FLOAT",
-        "FLOAT",
-    )
-    RETURN_NAMES = (
-        "source_audio",
-        "analysis_json",
-        "llm_input_text",
-        "energy_curve_json",
-        "emotion_curve_json",
-        "summary",
-        "bpm",
-        "visual_bpm",
-    )
+    RETURN_TYPES = ("AUDIO","STRING","STRING","STRING","STRING","STRING","FLOAT","FLOAT")
+    RETURN_NAMES = ("source_audio","analysis_json","llm_input_text","energy_curve_json",
+                    "emotion_curve_json","summary","bpm","visual_bpm")
     FUNCTION = "analyze"
     CATEGORY = "Fenglairh/Audio"
-    DESCRIPTION = (
-        "Analyze music for an MV-director LLM: BPM/beats, cleaned drum events, RMS energy curve, "
-        "audio-derived emotion proxy, unsupervised section boundaries, and optional Whisper cleanup."
-    )
+    DESCRIPTION = "v0.1.1 music analysis for MV-director LLM: lyric reconstruction, improved drums, merged sections and compact director payload."
 
-    def analyze(
-        self,
-        audio,
-        runtime_profile="local_h3_audio_drive",
-        energy_window_sec=0.5,
-        emotion_window_sec=4.0,
-        section_target_sec=6.0,
-        drum_sensitivity=0.60,
-        max_rhythm_events_for_llm=24,
-        whisper_output=None,
-        transcript_text="",
-        creative_brief="",
-    ):
+    def analyze(self, audio, runtime_profile="local_h3_audio_drive", energy_window_sec=0.5,
+                emotion_window_sec=4.0, section_target_sec=6.0, min_section_sec=3.0,
+                drum_sensitivity=0.60, max_rhythm_events_for_llm=24,
+                whisper_output=None, transcript_text="", creative_brief=""):
+
         if librosa is None or find_peaks is None:
-            raise RuntimeError(
-                "Missing dependency. Install requirements.txt for ComfyUI_FenglairhMusicAnalyzer. "
-                f"Original import error: {_IMPORT_ERROR}"
-            )
+            raise RuntimeError(f"Missing dependency. Install requirements.txt. Import error: {_IMPORT_ERROR}")
 
         y, sr = _as_mono_numpy(audio)
-        duration = float(len(y) / sr)
-
+        duration = float(len(y)/sr)
         transcript = _extract_transcript(whisper_output, transcript_text or "")
         beat = _analyze_beats(y, sr)
         energy = _analyze_energy(y, sr, energy_window_sec)
         drums = _analyze_drums(y, sr, drum_sensitivity)
-        sections = _analyze_sections(y, sr, section_target_sec, energy["curve"])
-        emotion = _analyze_emotion_proxy(
-            y,
-            sr,
-            energy["curve"],
-            beat["bpm_raw"],
-            emotion_window_sec,
-        )
+        sections = _analyze_sections(y, sr, section_target_sec, min_section_sec, energy["curve"])
+        emotion = _analyze_emotion_proxy(y, sr, energy["curve"], beat["bpm_raw"], emotion_window_sec)
 
-        # Phrase cut candidates: prefer ASR phrase boundaries, otherwise section boundaries.
-        phrase_boundaries = transcript.get("vocal_phrase_boundaries_sec") or []
+        if transcript["segments"]:
+            phrase_boundaries = [float(x["end_sec"]) for x in transcript["segments"][:-1]]
+        else:
+            phrase_boundaries = transcript.get("vocal_phrase_boundaries_sec") or []
         if not phrase_boundaries:
-            phrase_boundaries = [
-                s["end_sec"] for s in sections["sections"][:-1]
-            ]
+            phrase_boundaries = [float(x["end_sec"]) for x in sections["sections"][:-1]]
 
-        phrase_cuts = _align_boundaries_to_beats(
-            phrase_boundaries,
-            beat["beat_times_sec"],
-            duration,
+        phrase_cuts = _align_boundaries_to_beats(phrase_boundaries, beat["beat_times_sec"], duration)
+        energy_arc = _compress_energy_arc(energy["curve"], duration)
+        emotion_arc = _compress_emotion_arc(emotion["curve"])
+        director_events = _build_director_events(
+            phrase_cuts, sections["sections"], energy.get("peak_times_sec", []),
+            beat.get("bar_starts_estimated_sec", []), drums, max_rhythm_events_for_llm
         )
 
-        # Strong rhythm events for LLM: kicks, snares, bar starts and energy peaks.
-        strong_events = []
-        for e in drums["kick_events"]:
-            if e.get("strength", 0) >= 0.35:
-                strong_events.append({
-                    "time_sec": e["time_sec"],
-                    "type": "kick",
-                    "strength": e["strength"],
-                })
-        for e in drums["snare_events"]:
-            if e.get("strength", 0) >= 0.55:
-                strong_events.append({
-                    "time_sec": e["time_sec"],
-                    "type": "snare",
-                    "strength": e["strength"],
-                })
-        for t in beat["bar_starts_estimated_sec"]:
-            strong_events.append({
-                "time_sec": t,
-                "type": "bar_start_estimated",
-                "strength": 0.62,
-            })
-        for t in energy.get("peak_times_sec", []):
-            strong_events.append({
-                "time_sec": t,
-                "type": "energy_peak",
-                "strength": 0.78,
-            })
+        warnings = list(transcript.get("warnings", []))
+        warnings += [
+            "Emotion Arc is a DSP proxy; semantic acting emotion must be fused with lyrics and creative intent.",
+            "Section role hints are heuristic, not guaranteed verse/chorus semantics.",
+            "Bar starts use an estimated 4/4 directing grid."
+        ]
 
-        # Merge near-identical events by keeping stronger item.
-        strong_events = sorted(strong_events, key=lambda x: x["time_sec"])
-        merged = []
-        for e in strong_events:
-            if merged and abs(e["time_sec"] - merged[-1]["time_sec"]) < 0.08:
-                if e["strength"] > merged[-1]["strength"]:
-                    merged[-1] = e
-            else:
-                merged.append(e)
-        strong_events = _compact_events(merged, int(max_rhythm_events_for_llm))
+        duration_policy = "follow_source_audio" if runtime_profile == "local_h3_audio_drive" else "respect_official_h3_endpoint_limit"
 
-        warnings = []
-        warnings.extend(transcript.get("warnings", []))
-        warnings.append(
-            "emotion_curve uses DSP-derived audio proxies; semantic acting emotion should be fused with lyrics/user intent by the LLM."
-        )
-        warnings.append(
-            "section labels are heuristic role hints; exact verse/chorus semantics are not guaranteed."
-        )
-        warnings.append(
-            "bar_starts are estimated using a 4/4 directing grid unless an external meter analyzer is provided."
-        )
-
-        duration_policy = (
-            "follow_source_audio"
-            if runtime_profile == "local_h3_audio_drive"
-            else "respect_official_h3_endpoint_limit"
-        )
-
-        full_analysis = {
-            "schema_version": "1.0.0",
-            "document_type": "fenglairh_music_analysis",
-            "runtime_profile": runtime_profile,
-            "source": {
-                "duration_sec": _round(duration),
-                "sample_rate_hz": sr,
-            },
-            "duration_policy": duration_policy,
-            "transcript": transcript,
-            "rhythm": beat,
-            "percussion": drums,
-            "structure": sections,
-            "energy": energy,
-            "emotion": emotion,
-            "derived_cues": {
-                "phrase_aligned_cut_points_sec": phrase_cuts,
-                "strong_rhythm_events": strong_events,
-            },
-            "quality": {
-                "warnings": warnings,
-            },
+        full = {
+            "schema_version":"1.1.0","document_type":"fenglairh_music_analysis",
+            "runtime_profile":runtime_profile,
+            "source":{"duration_sec":_round(duration),"sample_rate_hz":sr},
+            "duration_policy":duration_policy,
+            "transcript":transcript,"rhythm":beat,"percussion":drums,"structure":sections,
+            "energy":{**energy,"director_arc":energy_arc},
+            "emotion":{**emotion,"director_arc":emotion_arc},
+            "derived_cues":{"phrase_aligned_cut_points_sec":phrase_cuts,"director_events":director_events},
+            "quality":{"warnings":warnings}
         }
 
-        # Compact payload specifically for an MV-director LLM.
-        llm_payload = {
-            "schema_version": "1.0.0",
-            "document_type": "h3_mv_llm_audio_payload",
-            "runtime_profile": runtime_profile,
-            "duration": {
-                "source_duration_sec": _round(duration),
-                "target_duration_policy": duration_policy,
+        payload = {
+            "schema_version":"1.1.0","document_type":"h3_mv_llm_audio_payload",
+            "runtime_profile":runtime_profile,
+            "duration":{"source_duration_sec":_round(duration),"target_duration_policy":duration_policy},
+            "creative_brief":creative_brief or "",
+            "lyrics":{
+                "language":transcript.get("language"),
+                "language_mismatch_detected":transcript.get("language_mismatch_detected",False),
+                "clean_text":transcript.get("clean_text",""),
+                "segments":transcript.get("segments",[])
             },
-            "creative_brief": creative_brief or "",
-            "lyrics": {
-                "language": transcript.get("language"),
-                "language_mismatch_detected": transcript.get("language_mismatch_detected", False),
-                "clean_text": transcript.get("clean_text", ""),
-                "segments": transcript.get("segments", []),
-                "vocal_phrase_boundaries_sec": transcript.get("vocal_phrase_boundaries_sec", []),
+            "rhythm":{
+                "bpm_raw":beat["bpm_raw"],"visual_bpm_candidate":beat["visual_bpm_candidate"],
+                "beat_count":beat["beat_count"],"major_cut_points_sec":phrase_cuts
             },
-            "rhythm": {
-                "bpm_raw": beat["bpm_raw"],
-                "visual_bpm_candidate": beat["visual_bpm_candidate"],
-                "beat_count": beat["beat_count"],
-                "phrase_aligned_cut_points_sec": phrase_cuts,
-                "bar_starts_estimated_sec": beat["bar_starts_estimated_sec"][:16],
+            "structure":{"sections":sections["sections"]},
+            "energy_arc":energy_arc,
+            "emotion_arc":emotion_arc,
+            "percussion_summary":{
+                "kick_count":drums["counts"]["kick"],"snare_count":drums["counts"]["snare"],
+                "hihat_count":drums["counts"]["hihat"],
+                "top_kicks":_compact_events(drums["kick_events"],6),
+                "top_snares":_compact_events(drums["snare_events"],6),
+                "top_hihats":_compact_events(drums["hihat_events"],4)
             },
-            "percussion": {
-                "kick_events": _compact_events(drums["kick_events"], 16),
-                "snare_events": _compact_events(drums["snare_events"], 16),
-                "hihat_events": _compact_events(drums["hihat_events"], 16),
+            "director_events":director_events,
+            "director_rules":{
+                "priority":["lyrics_and_major_cuts","section_boundaries","emotion_plus_lyrics",
+                            "energy_arc","director_events","kick_snare","micro_onsets"],
+                "cut_on_every_beat":False,
+                "use_hihat_for_micro_motion_only":True,
+                "acting_rule":"Lyrics/user intent control semantic emotion; energy/arousal control movement amplitude, camera speed, lighting, shot density and stage interaction."
             },
-            "structure": {
-                "sections": sections["sections"],
-            },
-            "energy": {
-                "curve": energy["curve"],
-                "events": energy["events"][:24],
-                "peak_times_sec": energy["peak_times_sec"][:16],
-            },
-            "emotion": {
-                "curve": emotion["curve"],
-                "semantic_warning": emotion["semantic_warning"],
-            },
-            "director_cues": {
-                "strong_rhythm_events": strong_events,
-                "priority": [
-                    "lyrics_and_phrase_boundaries",
-                    "section_boundaries",
-                    "emotion_proxy_plus_lyric_semantics",
-                    "energy_curve",
-                    "bar_starts_and_strong_rhythm",
-                    "kick_snare",
-                    "micro_onsets",
-                ],
-                "cut_on_every_beat": False,
-                "use_hihat_for_micro_motion_only": True,
-                "acting_rule": (
-                    "Use lyrics/user intent for semantic emotion; use energy/arousal for movement amplitude, "
-                    "camera speed, lighting intensity, and shot density."
-                ),
-            },
-            "quality": {
-                "warnings": warnings,
-            },
+            "quality":{"warnings":warnings}
         }
 
-        analysis_json = json.dumps(full_analysis, ensure_ascii=False, indent=2)
-        llm_json = json.dumps(llm_payload, ensure_ascii=False, indent=2)
-        energy_json = json.dumps(energy, ensure_ascii=False, indent=2)
-        emotion_json = json.dumps(emotion, ensure_ascii=False, indent=2)
+        analysis_json = json.dumps(full, ensure_ascii=False, indent=2)
+        llm_json = json.dumps(payload, ensure_ascii=False, indent=2)
+        energy_json = json.dumps({"curve":energy["curve"],"director_arc":energy_arc,
+                                  "events":energy["events"],"peak_times_sec":energy["peak_times_sec"]},
+                                 ensure_ascii=False, indent=2)
+        emotion_json = json.dumps({"curve":emotion["curve"],"director_arc":emotion_arc,
+                                   "semantic_warning":emotion["semantic_warning"]},
+                                  ensure_ascii=False, indent=2)
 
         llm_input_text = (
-            "以下是经过清洗和归一化的音乐分析 JSON。"
-            "请按照你的 MiniMax H3 音乐分析驱动 MV 规则使用这些数据："
-            "不要逐拍切镜；优先歌词/段落边界，其次情绪与能量，再使用强拍和鼓点作为动作、灯光和关键切镜强调。"
-            "Emotion Curve 为音频 DSP proxy，请结合歌词语义和用户创作要求决定人物真实情绪。"
-            "不要在最终 H3 Prompt 中原样复述这些原始 JSON。\n\n"
-            "[MUSIC_ANALYSIS_JSON]\n"
-            + llm_json
-            + "\n[/MUSIC_ANALYSIS_JSON]"
+            "以下是经过清洗、压缩和导演化归一的音乐分析 JSON。"
+            "不要逐拍切镜；优先歌词与 major_cut_points，其次结构、Emotion Arc、Energy Arc，"
+            "再用 director_events、Kick/Snare 做动作、灯光、观众互动和少量关键切镜强调。"
+            "Emotion Arc 是 DSP proxy，人物真实情绪必须结合歌词与 creative_brief。"
+            "不要在最终 H3 Prompt 中原样复述 JSON。\n\n[MUSIC_ANALYSIS_JSON]\n"
+            + llm_json + "\n[/MUSIC_ANALYSIS_JSON]"
         )
 
         summary = (
-            f"Duration={duration:.2f}s | BPM={beat['bpm_raw']:.2f} "
-            f"(visual≈{beat['visual_bpm_candidate']:.2f}) | "
-            f"Beats={beat['beat_count']} | "
-            f"Kick={drums['counts']['kick']} Snare={drums['counts']['snare']} "
-            f"HiHat={drums['counts']['hihat']} | "
-            f"Sections={len(sections['sections'])} | "
-            f"PhraseCuts={phrase_cuts}"
+            f"v0.1.1 | Duration={duration:.2f}s | BPM={beat['bpm_raw']:.2f} "
+            f"(visual≈{beat['visual_bpm_candidate']:.2f}) | Beats={beat['beat_count']} | "
+            f"Kick={drums['counts']['kick']} Snare={drums['counts']['snare']} HiHat={drums['counts']['hihat']} | "
+            f"Sections={len(sections['sections'])} | LyricSegments={len(transcript['segments'])} | "
+            f"MajorCuts={phrase_cuts} | DirectorEvents={len(director_events)}"
         )
 
-        return (
-            audio,
-            analysis_json,
-            llm_input_text,
-            energy_json,
-            emotion_json,
-            summary,
-            float(beat["bpm_raw"]),
-            float(beat["visual_bpm_candidate"]),
-        )
+        return (audio, analysis_json, llm_input_text, energy_json, emotion_json, summary,
+                float(beat["bpm_raw"]), float(beat["visual_bpm_candidate"]))
 
 
 NODE_CLASS_MAPPINGS = {
