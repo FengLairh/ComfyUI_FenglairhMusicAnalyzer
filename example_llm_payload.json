@@ -1,0 +1,43 @@
+{
+  "runtime_profile": "local_h3_audio_drive",
+  "duration": {
+    "source_duration_sec": 24.1,
+    "target_duration_policy": "follow_source_audio"
+  },
+  "creative_brief": "image1人物在演唱会现场边走边唱，间奏与观众互动，多角度切镜。",
+  "lyrics": {
+    "language": "zh",
+    "language_mismatch_detected": true,
+    "clean_text": "（由 Whisper 清洗后提供）",
+    "segments": [],
+    "vocal_phrase_boundaries_sec": [
+      0.0,
+      6.0,
+      11.0,
+      17.0,
+      24.1
+    ]
+  },
+  "rhythm": {
+    "bpm_raw": 184.57,
+    "visual_bpm_candidate": 92.285,
+    "beat_count": 73,
+    "phrase_aligned_cut_points_sec": [
+      5.921,
+      11.169,
+      16.939
+    ]
+  },
+  "director_cues": {
+    "cut_on_every_beat": false,
+    "priority": [
+      "lyrics_and_phrase_boundaries",
+      "section_boundaries",
+      "emotion_proxy_plus_lyric_semantics",
+      "energy_curve",
+      "bar_starts_and_strong_rhythm",
+      "kick_snare",
+      "micro_onsets"
+    ]
+  }
+}
