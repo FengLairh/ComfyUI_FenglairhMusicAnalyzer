@@ -3,6 +3,7 @@
 ## Unreleased
 - Preserve the legacy required-input order so existing ComfyUI workflows do not shift `drum_sensitivity` and `max_rhythm_events_for_llm` when loading v0.1.1.
 - Make `min_section_sec` optional for old serialized workflows and normalize explicit `None` values to safe defaults.
+- Repair widget values that were already saved while the v0.1.1 input order was incompatible, including shifted values, preserved `creative_brief` text, and the persisted `max_rhythm_events_for_llm=0` / `min_section_sec=null` case.
 
 ## v0.1.1
 - Reconstruct lyric segments from Whisper timestamp boundaries plus clean/corrected transcript text.
