@@ -951,5 +951,5 @@ NODE_CLASS_MAPPINGS = {
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
-    "FenglairhMusicAnalysisForLLM": "Fenglairh Music Analysis for LLM",
+    "FenglairhMusicAnalysisForLLM": "Music Analysis for LLM",
 }
