@@ -330,6 +330,99 @@ def _extract_transcript(whisper_output: Any = None, transcript_text: str = "") -
     }
 
 
+def _clock_timestamp_to_seconds(value: str) -> float:
+    hours, minutes, seconds = re.split(r":", value.replace(",", "."))
+    return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+
+
+def _parse_qwen_timestamps(timestamp_text: str) -> List[Dict[str, Any]]:
+    """Parse Qwen3-ASR plain timestamps and SRT subtitle output."""
+    text = str(timestamp_text or "").strip()
+    if not text or text.lower().startswith("no timestamps"):
+        return []
+
+    segments: List[Dict[str, Any]] = []
+    srt_pattern = re.compile(
+        r"(?ms)^\s*\d+\s*\r?\n\s*"
+        r"(\d{2}:\d{2}:\d{2}[,.]\d{3})\s*-->\s*"
+        r"(\d{2}:\d{2}:\d{2}[,.]\d{3})\s*\r?\n"
+        r"(.*?)(?=\r?\n\s*\d+\s*\r?\n|\Z)"
+    )
+    for match in srt_pattern.finditer(text):
+        lyric = re.sub(r"\s*\r?\n\s*", " ", match.group(3)).strip()
+        segments.append({
+            "id": f"lyr_{len(segments):03d}",
+            "start_sec": _round(_clock_timestamp_to_seconds(match.group(1))),
+            "end_sec": _round(_clock_timestamp_to_seconds(match.group(2))),
+            "text": lyric,
+            "alignment": "qwen3_forced_aligner_srt",
+        })
+    if segments:
+        return segments
+
+    line_pattern = re.compile(
+        r"^\s*\[?\s*(\d+(?:\.\d+)?)\s*-\s*"
+        r"(\d+(?:\.\d+)?)\s*\]?\s*:?[ \t]*(.*?)\s*$"
+    )
+    for line in text.splitlines():
+        match = line_pattern.match(line)
+        if not match:
+            continue
+        segments.append({
+            "id": f"lyr_{len(segments):03d}",
+            "start_sec": _round(float(match.group(1))),
+            "end_sec": _round(float(match.group(2))),
+            "text": match.group(3).strip(),
+            "alignment": "qwen3_forced_aligner",
+        })
+    return segments
+
+
+def _extract_qwen_transcript(
+    qwen_asr_text: str,
+    qwen_asr_language: str = "",
+    qwen_asr_timestamps: str = "",
+) -> Dict[str, Any]:
+    """Normalize common Qwen3-ASR ComfyUI STRING outputs."""
+    segments = _parse_qwen_timestamps(qwen_asr_timestamps)
+    clean_text = str(qwen_asr_text or "").strip()
+    if not clean_text and segments:
+        clean_text = " ".join(segment["text"] for segment in segments if segment["text"]).strip()
+    if not clean_text:
+        raise ValueError("qwen_asr_text is required; connect the Qwen3-ASR text output.")
+
+    reported_language = str(qwen_asr_language or "").strip() or None
+    if reported_language and reported_language.lower() == "auto":
+        reported_language = None
+    detected_language = _detect_text_language(clean_text)
+    mismatch = bool(
+        reported_language
+        and detected_language
+        and reported_language.lower() != detected_language.lower()
+    )
+    warnings = []
+    if mismatch:
+        warnings.append(
+            f"Qwen ASR language mismatch: reported={reported_language}, "
+            f"detected_from_text={detected_language}."
+        )
+    if qwen_asr_timestamps and not segments:
+        warnings.append("Qwen ASR timestamps were present but their format was not recognized.")
+
+    return {
+        "source": "qwen3_asr",
+        "language": detected_language or reported_language,
+        "reported_language": reported_language,
+        "language_mismatch_detected": mismatch,
+        "raw_text": clean_text,
+        "clean_text": clean_text,
+        "segments": segments,
+        "vocal_phrase_boundaries_sec": [segment["end_sec"] for segment in segments],
+        "segment_reconstruction_used": False,
+        "warnings": warnings,
+    }
+
+
 # -----------------------------
 # DSP Analysis
 
@@ -793,6 +886,7 @@ class FenglairhMusicAnalysisForLLM:
         return {
             "required": {
                 "audio": ("AUDIO",),
+                "qwen_asr_text": ("STRING", {"forceInput":True}),
                 "runtime_profile": (["local_h3_audio_drive", "official_h3_api"], {"default":"local_h3_audio_drive"}),
                 "energy_window_sec": ("FLOAT", {"default":0.5,"min":0.1,"max":2.0,"step":0.1}),
                 "emotion_window_sec": ("FLOAT", {"default":4.0,"min":2.0,"max":10.0,"step":0.5}),
@@ -807,8 +901,8 @@ class FenglairhMusicAnalysisForLLM:
                 # drum_sensitivity into min_section_sec and leave the max
                 # event count as None.
                 "min_section_sec": ("FLOAT", {"default":3.0,"min":1.5,"max":8.0,"step":0.5}),
-                "whisper_output": ("WHISPER_OUTPUT", {"forceInput":True}),
-                "transcript_text": ("STRING", {"forceInput":True}),
+                "qwen_asr_language": ("STRING", {"forceInput":True}),
+                "qwen_asr_timestamps": ("STRING", {"forceInput":True}),
                 "creative_brief": ("STRING", {"multiline":True,"default":"","forceInput":False}),
             }
         }
@@ -818,12 +912,12 @@ class FenglairhMusicAnalysisForLLM:
                     "emotion_curve_json","summary","bpm","visual_bpm")
     FUNCTION = "analyze"
     CATEGORY = "Fenglairh/Audio"
-    DESCRIPTION = "v0.1.1 music analysis for MV-director LLM: lyric reconstruction, improved drums, merged sections and compact director payload."
+    DESCRIPTION = "Music analysis for an MV-director LLM using Qwen3-ASR text, language and timestamp outputs."
 
-    def analyze(self, audio, runtime_profile="local_h3_audio_drive", energy_window_sec=0.5,
+    def analyze(self, audio, qwen_asr_text, runtime_profile="local_h3_audio_drive", energy_window_sec=0.5,
                 emotion_window_sec=4.0, section_target_sec=6.0, min_section_sec=3.0,
                 drum_sensitivity=0.60, max_rhythm_events_for_llm=24,
-                whisper_output=None, transcript_text="", creative_brief=""):
+                qwen_asr_language="", qwen_asr_timestamps="", creative_brief=""):
 
         if librosa is None or find_peaks is None:
             raise RuntimeError(f"Missing dependency. Install requirements.txt. Import error: {_IMPORT_ERROR}")
@@ -837,7 +931,11 @@ class FenglairhMusicAnalysisForLLM:
 
         y, sr = _as_mono_numpy(audio)
         duration = float(len(y)/sr)
-        transcript = _extract_transcript(whisper_output, transcript_text or "")
+        transcript = _extract_qwen_transcript(
+            qwen_asr_text,
+            qwen_asr_language,
+            qwen_asr_timestamps,
+        )
         beat = _analyze_beats(y, sr)
         energy = _analyze_energy(y, sr, energy_window_sec)
         drums = _analyze_drums(y, sr, drum_sensitivity)
@@ -869,7 +967,7 @@ class FenglairhMusicAnalysisForLLM:
         duration_policy = "follow_source_audio" if runtime_profile == "local_h3_audio_drive" else "respect_official_h3_endpoint_limit"
 
         full = {
-            "schema_version":"1.1.0","document_type":"fenglairh_music_analysis",
+            "schema_version":"1.2.0","document_type":"fenglairh_music_analysis",
             "runtime_profile":runtime_profile,
             "source":{"duration_sec":_round(duration),"sample_rate_hz":sr},
             "duration_policy":duration_policy,
@@ -881,7 +979,7 @@ class FenglairhMusicAnalysisForLLM:
         }
 
         payload = {
-            "schema_version":"1.1.0","document_type":"h3_mv_llm_audio_payload",
+            "schema_version":"1.2.0","document_type":"h3_mv_llm_audio_payload",
             "runtime_profile":runtime_profile,
             "duration":{"source_duration_sec":_round(duration),"target_duration_policy":duration_policy},
             "creative_brief":creative_brief or "",
@@ -935,7 +1033,7 @@ class FenglairhMusicAnalysisForLLM:
         )
 
         summary = (
-            f"v0.1.1 | Duration={duration:.2f}s | BPM={beat['bpm_raw']:.2f} "
+            f"v0.2.0 | Duration={duration:.2f}s | BPM={beat['bpm_raw']:.2f} "
             f"(visual≈{beat['visual_bpm_candidate']:.2f}) | Beats={beat['beat_count']} | "
             f"Kick={drums['counts']['kick']} Snare={drums['counts']['snare']} HiHat={drums['counts']['hihat']} | "
             f"Sections={len(sections['sections'])} | LyricSegments={len(transcript['segments'])} | "

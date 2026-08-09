@@ -2,7 +2,6 @@
 
 当前工作流可以把：
 
-- `LoadAudioUI → Audio To Text (mtb)`
 - `LoadAudioUI → FL_Audio_BPM_Analyzer`
 - `FL_Audio_BPM_Analyzer → FL_Audio_Drum_Detector`
 - 三路结果 → `TextCombinerSix`
@@ -15,8 +14,14 @@ LoadAudioUI.audio
    ├────────→ VRGDG_MiniMaxH3AudioDrive.source_audio
    └────────→ Fenglairh Music Analysis for LLM.audio
 
-Audio To Text (mtb).WHISPER_OUTPUT
-   └────────→ Fenglairh Music Analysis for LLM.whisper_output
+Qwen3-ASR Transcribe.text
+   └────────→ Fenglairh Music Analysis for LLM.qwen_asr_text
+
+Qwen3-ASR Transcribe.language
+   └────────→ Fenglairh Music Analysis for LLM.qwen_asr_language
+
+Qwen3-ASR Transcribe.timestamps
+   └────────→ Fenglairh Music Analysis for LLM.qwen_asr_timestamps
 
 Fenglairh Music Analysis for LLM.llm_input_text
    └────────→ TextCombiner（与用户“内容：...”合并）

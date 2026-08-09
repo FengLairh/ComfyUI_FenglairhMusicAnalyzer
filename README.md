@@ -4,11 +4,14 @@
 
 ## 节点
 
+v0.2.0 改用 Qwen3-ASR：节点直接接收转录文本、语言和 Forced Aligner 时间戳，不再依赖 MTB Whisper 的 `WHISPER_OUTPUT` 类型。
+
 ### Fenglairh Music Analysis for LLM
 
 输入：
 
 - `audio`：ComfyUI `AUDIO`
+- `qwen_asr_text`：必填，连接 Qwen3-ASR Transcribe 的 `text`
 - `runtime_profile`
   - `local_h3_audio_drive`：跟随实际音频时长
   - `official_h3_api`：由 LLM 按官方 H3 接口限制处理
@@ -17,8 +20,8 @@
 - `section_target_sec`：无监督音乐结构分段目标长度
 - `drum_sensitivity`：鼓点检测灵敏度
 - `max_rhythm_events_for_llm`：传给 LLM 的强节奏事件数量上限
-- 可选 `whisper_output`：直接连接 MTB `WHISPER_OUTPUT`
-- 可选 `transcript_text`：若你已经有清洗后的歌词文本，可直接传入
+- 可选 `qwen_asr_language`：连接 Qwen3-ASR Transcribe 的 `language`
+- 可选 `qwen_asr_timestamps`：连接 Qwen3-ASR Transcribe 的 `timestamps`，建议启用 Forced Aligner
 - 可选 `creative_brief`：MV 创作需求
 
 输出：
@@ -46,11 +49,9 @@
 - Energy Rise / Fall / Peak
 - 无监督音乐结构边界
 - DSP Emotion Proxy Curve
-- Whisper 输出清洗
-  - 删除 waveform / tensor / tokens 等对 LLM 无用数据
-  - 保留 text / segments / timestamp boundary
-  - 自动发现 `language=en` 但文本明显为中文的情况
-- 自动生成 Phrase-Aligned Cut Points
+- 清洗 Qwen3-ASR 文本、语言和时间戳输出
+- 支持 `0.00-1.25: 歌词`、`[0.00 - 1.25] 歌词` 和 SRT 格式
+- 有时间戳时生成 Phrase-Aligned Cut Points；没有时间戳时回退到音乐结构切点
 - 自动生成适合 MV LLM 的紧凑 JSON
 
 ## 重要说明：Emotion Curve
@@ -190,7 +191,9 @@ max_rhythm_events_for_llm = 24
 
 如果工作流曾在输入顺序不兼容的 v0.1.1 中打开并保存，错误值也可能已经写进 `widgets_values`。节点的前端扩展会在工作流加载时识别并迁移这种历史数据：错位的三个参数会恢复到各自字段，原有 `creative_brief` 文本会被保留，`max_rhythm_events_for_llm=0` 和无效的 `min_section_sec` 会恢复为安全默认值。更新后请重启 ComfyUI，并刷新浏览器页面后再运行工作流。
 
-### `transcript_text` 最佳用法
-- `whisper_output`：继续连接 MTB 的 `WHISPER_OUTPUT`，用于时间边界。
-- `transcript_text`：如果你有准确/修正后的歌词，接这里。v0.1.1 会按 Whisper 时间边界重建 `lyrics.segments`。
-- 没有准确歌词时可留空，节点会使用 ASR 的 `text` 尝试重建。
+### Qwen3-ASR 接入方式
+
+- `qwen_asr_text` 必须连接，空文本会直接报错。
+- `qwen_asr_language` 和 `qwen_asr_timestamps` 可以留空，但建议同时连接。
+- 使用 `DarioFT/ComfyUI-Qwen3-ASR` 时，请在 Loader 中启用 Forced Aligner，并在 Transcribe 节点打开 `return_timestamps`。
+- 节点不再接收 MTB Whisper 的 `WHISPER_OUTPUT`。
