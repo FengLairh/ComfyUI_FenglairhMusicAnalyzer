@@ -26,17 +26,15 @@ audio = {
 node = FenglairhMusicAnalysisForLLM()
 out = node.analyze(
     audio=audio,
+    qwen_asr_text="测试中文歌词\n这是第二句歌词",
+    qwen_asr_language="Chinese",
+    qwen_asr_timestamps="0.00-4.00: 测试中文歌词\n4.00-8.00: 这是第二句歌词",
     runtime_profile="local_h3_audio_drive",
     energy_window_sec=0.5,
     emotion_window_sec=3.0,
     section_target_sec=4.0,
     drum_sensitivity=0.6,
     max_rhythm_events_for_llm=16,
-    whisper_output={
-        "text": "测试中文歌词",
-        "language": "en",
-        "tokens": ["<|0.00|>", "xxx", "<|4.00|>", "xxx", "<|8.00|>"],
-    },
     creative_brief="测试演唱会MV"
 )
 
