@@ -71,6 +71,19 @@ def _safe_float(v, default=None):
         return default
 
 
+def _safe_int(v, default=None, minimum=None, maximum=None):
+    """Parse an integer widget value without letting legacy ``None`` leak through."""
+    parsed = _safe_float(v, default)
+    if parsed is None:
+        return default
+    value = int(round(parsed))
+    if minimum is not None:
+        value = max(int(minimum), value)
+    if maximum is not None:
+        value = min(int(maximum), value)
+    return value
+
+
 def _round(v: float, n: int = 3) -> float:
     return round(float(v), n)
 
@@ -784,11 +797,16 @@ class FenglairhMusicAnalysisForLLM:
                 "energy_window_sec": ("FLOAT", {"default":0.5,"min":0.1,"max":2.0,"step":0.1}),
                 "emotion_window_sec": ("FLOAT", {"default":4.0,"min":2.0,"max":10.0,"step":0.5}),
                 "section_target_sec": ("FLOAT", {"default":6.0,"min":3.0,"max":15.0,"step":0.5}),
-                "min_section_sec": ("FLOAT", {"default":3.0,"min":1.5,"max":8.0,"step":0.5}),
                 "drum_sensitivity": ("FLOAT", {"default":0.60,"min":0.05,"max":0.99,"step":0.01}),
                 "max_rhythm_events_for_llm": ("INT", {"default":24,"min":8,"max":48,"step":1}),
             },
             "optional": {
+                # Keep this new v0.1.1 input optional and after the legacy
+                # required inputs. ComfyUI serializes widget values by order;
+                # inserting it in the middle makes old workflows feed
+                # drum_sensitivity into min_section_sec and leave the max
+                # event count as None.
+                "min_section_sec": ("FLOAT", {"default":3.0,"min":1.5,"max":8.0,"step":0.5}),
                 "whisper_output": ("WHISPER_OUTPUT", {"forceInput":True}),
                 "transcript_text": ("STRING", {"forceInput":True}),
                 "creative_brief": ("STRING", {"multiline":True,"default":"","forceInput":False}),
@@ -809,6 +827,13 @@ class FenglairhMusicAnalysisForLLM:
 
         if librosa is None or find_peaks is None:
             raise RuntimeError(f"Missing dependency. Install requirements.txt. Import error: {_IMPORT_ERROR}")
+
+        # Optional inputs can be omitted by older serialized workflows. Keep
+        # the execution path safe for both those workflows and API callers
+        # that explicitly pass None.
+        min_section_sec = _safe_float(min_section_sec, 3.0)
+        min_section_sec = float(np.clip(min_section_sec, 1.5, 8.0))
+        max_rhythm_events_for_llm = _safe_int(max_rhythm_events_for_llm, 24, 8, 48)
 
         y, sr = _as_mono_numpy(audio)
         duration = float(len(y)/sr)
