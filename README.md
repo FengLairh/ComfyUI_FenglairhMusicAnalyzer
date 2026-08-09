@@ -188,6 +188,8 @@ max_rhythm_events_for_llm = 24
 
 `min_section_sec` 是 v0.1.1 新增的可选参数，放在旧参数之后。这样 ComfyUI 按位置保存的旧版工作流仍会把 `0.60` 读作 `drum_sensitivity`、把 `24` 读作 `max_rhythm_events_for_llm`，不会再出现 `min_section_sec=0.6` 或 `max_rhythm_events_for_llm=None` 的校验错误。
 
+如果工作流曾在输入顺序不兼容的 v0.1.1 中打开并保存，错误值也可能已经写进 `widgets_values`。节点的前端扩展会在工作流加载时识别并迁移这种历史数据：错位的三个参数会恢复到各自字段，原有 `creative_brief` 文本会被保留，`max_rhythm_events_for_llm=0` 和无效的 `min_section_sec` 会恢复为安全默认值。更新后请重启 ComfyUI，并刷新浏览器页面后再运行工作流。
+
 ### `transcript_text` 最佳用法
 - `whisper_output`：继续连接 MTB 的 `WHISPER_OUTPUT`，用于时间边界。
 - `transcript_text`：如果你有准确/修正后的歌词，接这里。v0.1.1 会按 Whisper 时间边界重建 `lyrics.segments`。
